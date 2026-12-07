@@ -262,6 +262,83 @@ void TestUdp(std::unique_ptr<AtModem>& modem) {
 }
 ```
 
+### Opus over SRTP/UDP (ML307)
+
+ESP-IDF Component Manager pulls in `libsrtp` when building this version of
+`esp-ml307`.
+
+#### Media Configuration
+
+Ask the media service for one fresh authorization for this device. The template
+below is a handoff format, not a file the component reads. Replace all `null`
+values with the issued values before use.
+
+```json
+{
+  "remote_host": null,
+  "remote_port": null,
+  "tx": {"ssrc": null, "payload_type": null, "master_key": null, "master_salt": null},
+  "rx": {"ssrc": null, "payload_type": null, "master_key": null, "master_salt": null},
+  "registration_key": null,
+  "expires_at": null
+}
+```
+
+| Field | How to fill `OpusSrtpConfig` |
+| --- | --- |
+| `remote_host`, `remote_port` | Copy the reachable media IPv4 address or hostname and UDP port. Do not use an `https://` or `wss://` URL. |
+| `tx`, `rx` | Keep both directions as issued for this device: `tx` is upload, `rx` is download. Copy the numeric `ssrc` and `payload_type`; Base64-decode each `master_key` to 16 bytes and each `master_salt` to 14 bytes. |
+| `registration_key` | Base64-decode to 32 bytes. Use the value issued with this same `tx`/`rx` pair. |
+| `expires_at` | Subtract the synchronized UTC time from the issued expiry just before `Start()`. Set `valid_for_ms` to the positive remaining milliseconds, within the `uint32_t` range. Do not start with an expired lease or an unsynchronized clock. |
+
+Keep issued keys out of source control and logs. Leave queue and diagnostic
+settings at their defaults for first use.
+
+#### Connect and Exchange Audio
+
+1. Follow [Basic Usage](#basic-usage) to detect the ML307 with your board's UART settings and wait for `WaitForNetworkReady()` to return `NetworkStatus::Ready`. Reuse the existing modem if the firmware already owns an online instance.
+2. On the control task, call `StartVoice()` below with the completed configuration. `CreateUdp()` obtains a dedicated UDP client; `Start()` opens it to the configured endpoint, sends media registration and waits for a verified acknowledgment. Do not call `Udp::Connect()` separately or send a registration packet yourself.
+3. A successful `StartVoice()` means media registration succeeded, not that the peer is present or already sending. You can receive Opus before sending any audio. If startup fails, check `.error().code` and do not start submitting audio. The component handles media keepalive after startup.
+4. At call end, or when the control task handles a `Faulted` state, stop feeding Opus and call `StopVoice()` on that same control task.
+
+```cpp
+#include "at_modem.h"
+#include "opus_srtp_transport.h"
+
+// Callback functions are provided by the firmware.
+void QueueReceivedOpus(const OpusSrtpRxPacket& packet);
+void QueueMediaState(const OpusSrtpStateEvent& event);
+
+// Control task: start before enabling the encoder's media output.
+OpusSrtpResult<uint64_t> StartVoice(AtModem& modem,
+                                  OpusSrtpTransport& media,
+                                  const OpusSrtpConfig& config) {
+    return media.Start(modem.CreateUdp(), config, {
+        .on_opus = QueueReceivedOpus,
+        .on_state = QueueMediaState,
+    });
+}
+
+// Encoder task: call once per complete Opus packet after StartVoice succeeds.
+OpusSrtpResult<> SendVoice(OpusSrtpTransport& media, const uint8_t* opus,
+                          size_t size, uint64_t frame_index, int64_t captured_us) {
+    return media.SendOpus({opus, size, frame_index, captured_us});
+}
+
+// Same control task: stop submitting audio before calling this.
+OpusSrtpResult<> StopVoice(OpusSrtpTransport& media) {
+    return media.Stop();
+}
+```
+
+- Increment `frame_index` as audio is captured, without renumbering dropped
+  frames. Record `captured_us` at capture time using `OpusSrtpTransport::NowUs()`.
+  A successful `SendVoice()` means local enqueue, not delivery.
+- Copy the ordered Opus payload and any needed metadata into a bounded playback
+  queue before `QueueReceivedOpus()` returns. Keep callbacks non-blocking; do
+  not call `Stop()` from them. Keep the modem and callback targets alive until
+  `StopVoice()` succeeds. See [Error Handling](#error-handling) for recovery.
+
 ## Error Handling
 
 Synchronous results are in the return value. Do not call `GetLastError()`; that API was removed.
@@ -272,6 +349,7 @@ Synchronous results are in the return value. Do not call `GetLastError()`; that 
 | `NetworkResult<>` | `std::expected<void, NetworkError>` | `Open()` / `Connect()` |
 | `AtResult` | `std::expected<void, AtError>` | `AtUart::SendCommand()` / `SetBaudRate()` |
 | `AtValue<T>` | `std::expected<T, AtError>` | `AtModem::Detect()` |
+| `OpusSrtpResult<T>` | `std::expected<T, OpusSrtpError>` | `OpusSrtpTransport::Start()` / `SendOpus()` / `Stop()` (`T = void` for send and stop) |
 
 `NetworkError` keeps both a category and the native code:
 
@@ -329,6 +407,33 @@ if (!opened) {
 }
 ```
 
+Opus SRTP follows the same pattern, but `OpusSrtpError::code` uses `OpusSrtpErrc`, not `NetworkErrc`:
+
+```cpp
+auto sent = media.SendOpus(frame);
+if (!sent) {
+    const auto& err = sent.error();
+    switch (err.code) {
+        case OpusSrtpErrc::QueueFull:
+        case OpusSrtpErrc::PacketExpired:
+            break;  // Drop this frame; continue with the next fresh frame.
+        default:
+            ESP_LOGE(TAG, "Opus submission failed: %d", static_cast<int>(err.code));
+            break;
+    }
+}
+```
+
+Do not retry or renumber dropped frames. Successful submission only means local
+enqueue; check `GetSnapshot().stats` for later send failures and receive drops.
+For `Start()` failures, keep audio submission disabled: check configuration and
+the UDP adapter for `InvalidArgument` or `UnsupportedTransport`, crypto setup for
+`CryptoFailure`, and modem reachability, endpoint and authorization for
+`NetworkFailure` or `Timeout`. Renew expired authorization on `KeyExpired`.
+For `InvalidState` or `InvalidContext`, check call order and task context.
+If `Stop()` times out, keep audio disabled and retry from the same control task
+before releasing the transport, modem or callback targets.
+
 AT errors can be converted to network errors:
 
 ```cpp
@@ -347,6 +452,7 @@ After a connection is established, later failures go through callbacks:
 - WebSocket: `OnError(const NetworkError&)`
 - MQTT: `OnError(const std::string&)`
 - TCP: `OnDisconnected()`
+- Opus SRTP: `on_state(const OpusSrtpStateEvent&)` (`Faulted` with `reason`). On `KeyExpired` or `NetworkFailure`, post the event to the control task to stop audio and call `Stop()`, not from the callback. For a new call, confirm the modem is online and use fresh authorization.
 - Modem: `OnNetworkStateChanged(bool)`
 
 Network attach still uses `NetworkStatus` (SIM / registration / timeout). That is separate from transport-level `NetworkError`:

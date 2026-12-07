@@ -261,6 +261,78 @@ void TestUdp(std::unique_ptr<AtModem>& modem) {
 }
 ```
 
+### Opus over SRTP/UDP（ML307）
+
+编译此版本的 `esp-ml307` 时，ESP-IDF 组件管理器会自动获取 `libsrtp`。
+
+#### 媒体配置
+
+先向媒体服务获取本设备的一组新授权。下面的 JSON 是交付模板，组件不直接读取文件；
+使用前将所有 `null` 替换为实际签发值。
+
+```json
+{
+  "remote_host": null,
+  "remote_port": null,
+  "tx": {"ssrc": null, "payload_type": null, "master_key": null, "master_salt": null},
+  "rx": {"ssrc": null, "payload_type": null, "master_key": null, "master_salt": null},
+  "registration_key": null,
+  "expires_at": null
+}
+```
+
+| 字段 | 如何填入 `OpusSrtpConfig` |
+| --- | --- |
+| `remote_host`、`remote_port` | 填设备可达的媒体服务 IPv4 地址或域名及 UDP 端口，不填 `https://` 或 `wss://` URL。 |
+| `tx`、`rx` | 按本设备视角原样对应，`tx` 是上行，`rx` 是下行，不互换。`ssrc`、`payload_type` 直接填数值；每组 `master_key`、`master_salt` 分别 Base64 解码为 16、14 字节。 |
+| `registration_key` | Base64 解码为 32 字节，必须和 `tx`、`rx` 来自同一组授权。 |
+| `expires_at` | 在调用 `Start()` 前，用签发的到期时间减去已校时的当前 UTC 时间，将剩余毫秒填入 `valid_for_ms`，须为正数且在 `uint32_t` 范围内。未校时或已过期不启动。 |
+
+真实密钥不提交 Git、不写日志。首次联调可保留队列和诊断的默认配置。
+
+#### 连接和收发
+
+1. 按[基础用法](#基础用法)使用实际板子的 UART 配置检测 ML307，并等待 `WaitForNetworkReady()` 返回 `NetworkStatus::Ready`。固件已经持有入网的 ML307 时，直接复用。
+2. 在控制任务调用下面的 `StartVoice()`，传入填好的配置。`CreateUdp()` 创建独立的 UDP 客户端；`Start()` 接管它，打开到媒体服务的 UDP 通道，发送媒体注册并等待有效确认。固件不必单独调用 `Udp::Connect()` 或手动发送注册包。
+3. `StartVoice()` 成功只表示媒体注册成功，不代表对端已加入或出声。本端即使未发送 Opus，也能接收对端音频。启动失败检查 `.error().code`，不要开始提交音频。启动后的媒体保活由组件负责。
+4. 通话结束或控制任务收到 `Faulted` 状态后，停止向组件提交音频，再由同一控制任务调用 `StopVoice()`。
+
+```cpp
+#include "at_modem.h"
+#include "opus_srtp_transport.h"
+
+// Callback functions are provided by the firmware.
+void QueueReceivedOpus(const OpusSrtpRxPacket& packet);
+void QueueMediaState(const OpusSrtpStateEvent& event);
+
+// Control task: start before enabling the encoder's media output.
+OpusSrtpResult<uint64_t> StartVoice(AtModem& modem,
+                                  OpusSrtpTransport& media,
+                                  const OpusSrtpConfig& config) {
+    return media.Start(modem.CreateUdp(), config, {
+        .on_opus = QueueReceivedOpus,
+        .on_state = QueueMediaState,
+    });
+}
+
+// Encoder task: call once per complete Opus packet after StartVoice succeeds.
+OpusSrtpResult<> SendVoice(OpusSrtpTransport& media, const uint8_t* opus,
+                          size_t size, uint64_t frame_index, int64_t captured_us) {
+    return media.SendOpus({opus, size, frame_index, captured_us});
+}
+
+// Same control task: stop submitting audio before calling this.
+OpusSrtpResult<> StopVoice(OpusSrtpTransport& media) {
+    return media.Stop();
+}
+```
+
+- `frame_index` 随采集递增，丢帧不重新编号。`captured_us` 在采集时用
+  `OpusSrtpTransport::NowUs()` 记录。发送成功只表示本地入队，不代表对端收到。
+- `QueueReceivedOpus()` 返回前，将已排序的 Opus 包及所需元数据复制到有界播放队列。
+  回调不阻塞、不调用 `Stop()`。模组和回调依赖须保留到 `StopVoice()` 成功，
+  调用失败时参见[错误处理](#错误处理)。
+
 ## 错误处理
 
 同步调用的结果在返回值里，不要再查询 `GetLastError()`（该接口已删除）。
@@ -271,6 +343,7 @@ void TestUdp(std::unique_ptr<AtModem>& modem) {
 | `NetworkResult<>` | `std::expected<void, NetworkError>` | `Open()` / `Connect()` 等无返回值接口 |
 | `AtResult` | `std::expected<void, AtError>` | `AtUart::SendCommand()` / `SetBaudRate()` |
 | `AtValue<T>` | `std::expected<T, AtError>` | `AtModem::Detect()` |
+| `OpusSrtpResult<T>` | `std::expected<T, OpusSrtpError>` | `OpusSrtpTransport::Start()` / `SendOpus()` / `Stop()`（发送和停止的 `T` 为 `void`） |
 
 `NetworkError` 包含分类码和底层原始码：
 
@@ -328,6 +401,30 @@ if (!opened) {
 }
 ```
 
+Opus SRTP 也按返回码分支，`OpusSrtpError::code` 使用 `OpusSrtpErrc`，不是 `NetworkErrc`：
+
+```cpp
+auto sent = media.SendOpus(frame);
+if (!sent) {
+    const auto& err = sent.error();
+    switch (err.code) {
+        case OpusSrtpErrc::QueueFull:
+        case OpusSrtpErrc::PacketExpired:
+            break;  // Drop this frame; continue with the next fresh frame.
+        default:
+            ESP_LOGE(TAG, "Opus submission failed: %d", static_cast<int>(err.code));
+            break;
+    }
+}
+```
+
+丢弃的帧不重发、不重编号。提交成功只表示本地入队，后续发送失败和接收丢弃的累计值可查
+`GetSnapshot().stats`。`Start()` 失败时保持停发：`InvalidArgument` 或
+`UnsupportedTransport` 检查配置和 UDP 客户端，`CryptoFailure` 检查加密初始化，
+`NetworkFailure` 或 `Timeout` 检查模组网络、媒体地址和授权，`KeyExpired` 重新申请授权。
+`InvalidState` 或 `InvalidContext` 检查调用顺序和任务上下文。
+`Stop()` 超时时保持停发，在同一控制任务重试，成功后再释放传输对象、模组和回调依赖。
+
 AT 层错误可以转成网络错误：
 
 ```cpp
@@ -346,6 +443,7 @@ if (auto result = uart->SendCommand("AT+CSQ", 1000); result) {
 - WebSocket: `OnError(const NetworkError&)`
 - MQTT: `OnError(const std::string&)`
 - TCP: `OnDisconnected()`
+- Opus SRTP: `on_state(const OpusSrtpStateEvent&)`（`Faulted` 时通过 `reason` 取原因）。遇到 `KeyExpired` 或 `NetworkFailure`，通知控制任务停发并调用 `Stop()`，不在回调里直接停止。重开前确认模组已入网，并取得新授权。
 - Modem: `OnNetworkStateChanged(bool)`
 
 驻网阶段仍使用 `NetworkStatus`（SIM / 注册 / 超时），与传输层的 `NetworkError` 分开：
