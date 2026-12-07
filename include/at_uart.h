@@ -5,6 +5,7 @@
 #include <vector>
 #include <functional>
 #include <mutex>
+#include <chrono>
 #include <list>
 #include <cstdlib>
 #include <memory>
@@ -74,6 +75,9 @@ public:
     AtResult SendCommand(const std::string& command, size_t timeout_ms = 3000, bool add_crlf = true);
     AtResult SendCommandWithData(const std::string& command, size_t timeout_ms = 3000, bool add_crlf = true,
                                  const char* data = nullptr, size_t data_length = 0);
+    AtResult SendCommandWithDataBefore(const std::string& command, size_t timeout_ms, bool add_crlf,
+                                      const char* data, size_t data_length,
+                                      std::chrono::steady_clock::time_point deadline);
     std::string GetResponse() const;
     
     // Callback Management
@@ -104,7 +108,7 @@ private:
     AtError last_error_{};
     std::string response_;
     bool wait_for_response_ = false;
-    std::mutex command_mutex_;
+    std::timed_mutex command_mutex_;
     mutable std::mutex mutex_;
     mutable std::mutex urc_mutex_;  // Independent mutex for urc_callbacks_
     std::mutex dtr_mutex_;

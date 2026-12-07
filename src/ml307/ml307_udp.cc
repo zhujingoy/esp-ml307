@@ -149,13 +149,17 @@ void Ml307Udp::Disconnect() {
 }
 
 int Ml307Udp::Send(const std::string& data) {
+    return SendBefore(data, std::chrono::steady_clock::time_point::max());
+}
+
+int Ml307Udp::SendBefore(const std::string& data, std::chrono::steady_clock::time_point deadline) {
     if (!connected_) {
         ESP_LOGE(TAG, "Not connected");
         return -1;
     }
 
     std::string command = "AT+MIPSEND=" + std::to_string(udp_id_) + "," + std::to_string(data.size());
-    if (!at_uart_->SendCommandWithData(command, 1000, true, data.data(), data.size())) {
+    if (!at_uart_->SendCommandWithDataBefore(command, 1000, true, data.data(), data.size(), deadline)) {
         ESP_LOGE(TAG, "Failed to send data chunk");
         return -1;
     }

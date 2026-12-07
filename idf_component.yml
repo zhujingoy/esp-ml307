@@ -1,4 +1,5 @@
 dependencies:
+  espressif/libsrtp: '2.8.0~1'
   idf: '>=5.5.2'
   78/uart-uhci:
     version: ^0.4.1

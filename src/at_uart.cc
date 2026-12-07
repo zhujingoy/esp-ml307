@@ -511,7 +511,20 @@ AtResult AtUart::WaitCommandComplete(size_t timeout_ms) {
 }
 
 AtResult AtUart::SendCommandWithData(const std::string& command, size_t timeout_ms, bool add_crlf, const char* data, size_t data_length) {
-    std::lock_guard<std::mutex> lock(command_mutex_);
+    return SendCommandWithDataBefore(command, timeout_ms, add_crlf, data, data_length,
+                                     std::chrono::steady_clock::time_point::max());
+}
+
+AtResult AtUart::SendCommandWithDataBefore(const std::string& command, size_t timeout_ms, bool add_crlf,
+                                          const char* data, size_t data_length,
+                                          std::chrono::steady_clock::time_point deadline) {
+    using Clock = std::chrono::steady_clock;
+    std::unique_lock lock(command_mutex_, std::defer_lock);
+    if (deadline == Clock::time_point::max()) {
+        lock.lock();
+    } else if (!lock.try_lock_until(deadline) || Clock::now() >= deadline) {
+        return std::unexpected(AtError{AtErrc::Timeout});
+    }
     if (debug_) {
         ESP_LOGI(TAG, ">> %.64s (%u bytes)", command.data(), command.length());
     }

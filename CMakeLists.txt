@@ -8,6 +8,7 @@ set(COMMON_SRCS
     "src/esp/esp_udp.cc"
     "src/web_socket.cc"
     "src/http_client.cc"
+    "src/opus_srtp_transport.cc"
 )
 
 # Additional source files for non-ESP32 targets (uart-uhci not supported on ESP32)
@@ -43,6 +44,10 @@ idf_component_register(
         "esp-tls"
         "pthread"
         "mqtt"
+    PRIV_REQUIRES
+        "mbedtls"
+        "esp_hw_support"
+        "espressif__libsrtp"
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)

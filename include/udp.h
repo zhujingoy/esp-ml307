@@ -4,6 +4,7 @@
 #include "network_error.h"
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <string>
 
@@ -13,6 +14,9 @@ public:
     virtual NetworkResult<> Connect(const std::string& host, int port) = 0;
     virtual void Disconnect() = 0;
     virtual int Send(const std::string& data) = 0;
+    // Realtime adapters must check the deadline again after taking the transport lock.
+    virtual int SendBefore(const std::string&, std::chrono::steady_clock::time_point) { return -1; }
+    virtual bool SupportsSendBefore() const { return false; }
 
     virtual void OnMessage(std::function<void(const std::string& data)> callback) {
         message_callback_ = std::move(callback);
